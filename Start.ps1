@@ -1,7 +1,9 @@
 ﻿param(
     [ValidateSet('Quality','Fast','CPU')][string]$Mode = 'Quality',
     [switch]$DebugEngine,
-    [switch]$InstallRuntimeOnly
+    [switch]$InstallRuntimeOnly,
+    [switch]$DisableCpuFallback,
+    [ValidateRange(0,8192)][int]$GpuReserveMiB = 1024
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -12,22 +14,24 @@ $engineRoot = Join-Path $root 'engine'
 $modelRoot = Join-Path $root 'models'
 $local = Join-Path $root 'local'
 New-Item -ItemType Directory -Force -Path $engineRoot,$modelRoot,$local | Out-Null
-if ($Mode -eq 'Quality') {
-    $repo = 'tencent/Hy-MT3-7B-GGUF'
-    $file = 'Hy-MT3-7B-Q4_K_M.gguf'
-    $modelAlias = 'koto-quality-7b'
-    $approx = '5.15 GB'
-} else {
-    $repo = 'tencent/Hy-MT3-1.8B-GGUF'
-    $file = 'Hy-MT3-1.8B-Q8_0.gguf'
-    $modelAlias = 'koto-fast-1.8b'
-    $approx = '1.91 GB'
+function Get-LaunchProfile([string]$LaunchMode) {
+    if ($LaunchMode -eq 'Quality') {
+        return @{
+            Repo = 'tencent/Hy-MT3-7B-GGUF'
+            File = 'Hy-MT3-7B-Q4_K_M.gguf'
+            Alias = 'koto-quality-7b'
+            SizeLabel = '5.15 GB'
+        }
+    }
+    return @{
+        Repo = 'tencent/Hy-MT3-1.8B-GGUF'
+        File = 'Hy-MT3-1.8B-Q8_0.gguf'
+        Alias = 'koto-fast-1.8b'
+        SizeLabel = '1.91 GB'
+    }
 }
 $backend = if ($Mode -eq 'CPU') { 'cpu' } else { 'vulkan' }
-$gpuLayers = if ($Mode -eq 'CPU') { '0' } else { 'auto' }
-$binRoot = Join-Path $engineRoot $backend
 $engineTag = 'b13043'
-$managedBin = Join-Path $binRoot $engineTag
 function Find-Engine([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $null }
     $required = @('llama-server-impl.dll','llama-common.dll','mtmd.dll','llama.dll',
@@ -55,6 +59,8 @@ function Confirm-Download([string]$Message) {
     if ((Read-Host 'Download now? (Y/N)') -notmatch '^[Yy]$') { throw 'Download cancelled by user.' }
 }
 function Get-Engine {
+    $binRoot = Join-Path $engineRoot $backend
+    $managedBin = Join-Path $binRoot $engineTag
     $existing = Find-Engine $managedBin
     if (-not $existing) { $existing = Find-Engine $binRoot }
     if ($existing) { return $existing }
@@ -114,9 +120,11 @@ function Confirm-EngineReady([IO.FileInfo]$Executable) {
             }
             if ($backend -eq 'vulkan' -and $devices -notmatch '(?m)^\s*Vulkan\d+:') {
                 $diagnostics = Get-Content -LiteralPath $stderr -Raw
-                throw "Vulkan device not found. Check the AMD driver or run Start-CPU.cmd. $diagnostics"
+                Write-Warning "Vulkan device not found. $diagnostics"
+                return $false
             }
             if ($DebugEngine) { Write-Host $devices }
+            return $true
         } finally {
             $process.Dispose()
         }
@@ -124,7 +132,10 @@ function Confirm-EngineReady([IO.FileInfo]$Executable) {
         Remove-Item -LiteralPath $stdout,$stderr -Force -ErrorAction SilentlyContinue
     }
 }
-function Get-ModelFile {
+function Get-ModelFile([hashtable]$Launch) {
+    $repo = $Launch.Repo
+    $file = $Launch.File
+    $approx = $Launch.SizeLabel
     $modelPath = Join-Path $modelRoot $file
     $metaPath = "$modelPath.verified.json"
     if ((Test-Path -LiteralPath $modelPath) -and (Test-Path -LiteralPath $metaPath)) {
@@ -167,7 +178,7 @@ function Get-ModelFile {
     return $modelPath
 }
 try {
-    Write-Host "KOTO 0.1.2 | $Mode | $backend" -ForegroundColor Cyan
+    Write-Host "KOTO 0.2.0 | $Mode | $backend" -ForegroundColor Cyan
     # Prevent accidentally starting two large models at the same time.
     $mutex = New-Object -TypeName System.Threading.Mutex -ArgumentList @($false,'Local\KOTO-Translator-8765')
     try { $locked = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
@@ -181,8 +192,16 @@ try {
             Write-Host "Runtime files ready: $($exe.FullName)" -ForegroundColor Green
             return
         }
-        Confirm-EngineReady $exe
-        $model = Get-ModelFile
+        if (-not (Confirm-EngineReady $exe)) {
+            if ($DisableCpuFallback) { throw 'Vulkan device not found. Check the AMD driver or run Start-CPU.cmd.' }
+            Write-Warning 'Starting the 1.8B model in CPU mode.'
+            $Mode = 'CPU'
+            $backend = 'cpu'
+            $exe = Get-Engine
+            $null = Confirm-EngineReady $exe
+        }
+        $launch = Get-LaunchProfile $Mode
+        $model = Get-ModelFile $launch
         $keyPath = Join-Path $local 'connection-key.txt'
         if (-not (Test-Path -LiteralPath $keyPath)) {
             $bytes = New-Object byte[] 32
@@ -198,8 +217,12 @@ try {
         Write-Host 'Key file: local/connection-key.txt. Keep it private.'
         Write-Host 'Loading model. Check Connection in the KOTO side panel after loading.'
         Write-Host 'Close this window or press Ctrl+C to stop the model and free memory.'
-        $argsList = @('-m',$model,'--alias',$modelAlias,'--host','127.0.0.1','--port','8765','--api-key-file',$keyPath,'-ngl',$gpuLayers,'-c','4096','-np','1','-b','256','-ub','128','--jinja','--offline','--no-webui','--no-slots')
-        if ($backend -eq 'cpu') { $argsList += @('--device','none') }
+        $argsList = @('-m',$model,'--alias',$launch.Alias,'--host','127.0.0.1','--port','8765','--api-key-file',$keyPath,'-c','4096','-np','1','-b','256','-ub','128','--jinja','--offline','--no-webui','--no-slots')
+        if ($backend -eq 'cpu') {
+            $argsList += @('--device','none','-ngl','0')
+        } else {
+            $argsList += @('-ngl','auto','--fit','on','--fit-target',[string]$GpuReserveMiB)
+        }
         if (-not $DebugEngine) { $argsList += '--log-disable' } else { Write-Warning 'Debug logging enabled. Use non-sensitive test text only.' }
         if ($exe.Name -eq 'llama.exe') { $argsList = @('serve') + $argsList }
         Push-Location -LiteralPath $exe.DirectoryName

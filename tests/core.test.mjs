@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ENDPOINT, detectLanguage, resolveDirection, splitText, makePrompt, getModel, translateChunk, translateText } from '../extension/core.mjs';
+import { ENDPOINT, checkTranslation, detectLanguage, matchingTerms, parseGlossary, resolveDirection, splitText, makePrompt, getModel, translateChunk, translateText } from '../extension/core.mjs';
 const opts = { key: 'local-test-key', model: 'test-model', source: 'ja', target: 'ko', style: 'natural' };
 const json = (data, status=200) => new Response(JSON.stringify(data), {status, headers:{'Content-Type':'application/json'}});
 const completion = (content, finish_reason='stop') => json({choices:[{message:{content},finish_reason}]});
@@ -67,4 +67,22 @@ test('long text reports progress and translates all chunks', async () => {
   await translateText(source,{...opts,fetcher:async()=>{calls++;return completion('번역');},onProgress:(a,b)=>{last=[a,b]}});
   assert.ok(calls>1);
   assert.deepEqual(last,[calls,calls]);
+});
+test('only glossary entries matching the source reach the local prompt', async () => {
+  const glossary = parseGlossary('東京 => 도쿄\r\n\r\n大阪 => 오사카');
+  assert.throws(() => parseGlossary('東京: 도쿄'), /형식/);
+  assert.throws(() => parseGlossary('東京 => '), /형식/);
+  assert.deepEqual(matchingTerms('東京駅', glossary), [['東京', '도쿄']]);
+  await translateChunk('東京駅', { ...opts, glossary, fetcher: async (_, request) => {
+    const prompt = JSON.parse(request.body).messages[0].content;
+    assert.match(prompt, /\["東京","도쿄"\]/u);
+    assert.doesNotMatch(prompt, /大阪|오사카/u);
+    return completion('도쿄역');
+  } });
+});
+test('check flags language, number and glossary differences while accepting localized digits', () => {
+  const terms = [['東京', '도쿄']];
+  assert.deepEqual(checkTranslation('東京は３,０００円', '도쿄는 3000엔입니다', 'ko', terms), []);
+  assert.deepEqual(checkTranslation('東京は３,０００円', 'Tokyo', 'ko', terms), ['번역 언어', '숫자 표기', '사용자 사전']);
+  assert.deepEqual(checkTranslation('도쿄', '東京', 'ja'), []);
 });

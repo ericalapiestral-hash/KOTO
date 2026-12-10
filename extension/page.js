@@ -4,6 +4,9 @@
   const entries = new Map();
   const lookup = new WeakMap();
   let serial = 0;
+  let display = 'translation';
+  let revision = 0;
+  let observer, watchTimeout;
   const skip = 'script,style,noscript,template,textarea,input,select,option,pre,code,kbd,samp,svg,math,[contenteditable]:not([contenteditable="false"]),[translate="no"],.notranslate,[aria-hidden="true"],[hidden]';
   const sourceMatches = (text, direction, hint) => {
     const ko = (text.match(/\p{Script=Hangul}/gu) || []).length;
@@ -63,12 +66,47 @@
   }
   function apply(id, expected, translated) {
     const e = entries.get(id);
-    if (!e || e.applied || !e.node.isConnected || e.original !== expected || e.node.nodeValue !== expected || typeof translated !== 'string') return false;
-    e.node.nodeValue = translated;
-    e.rendered = translated; e.applied = true;
+    if (!e || e.applied || !e.node.isConnected || e.original !== expected || e.node.nodeValue !== expected ||
+        typeof translated !== 'string' || !isVisibleText(e.node)) return false;
+    e.translation = translated;
+    render(e);
     return true;
   }
+  function render(entry) {
+    entry.rendered = display === 'both'
+      ? `${entry.original.trimEnd()} 〔${entry.translation.trim()}〕${entry.original.match(/\s*$/u)[0]}`
+      : entry.translation;
+    entry.applied = true;
+    entry.node.nodeValue = entry.rendered;
+  }
+  function setDisplay(mode) {
+    display = mode === 'both' ? 'both' : 'translation';
+    for (const entry of entries.values()) {
+      if (entry.applied && entry.node.isConnected && entry.node.nodeValue === entry.rendered) render(entry);
+    }
+  }
+  function stopWatching() {
+    clearTimeout(watchTimeout);
+    observer?.disconnect();
+    observer = null;
+  }
+  function watchChanges() {
+    if (!observer) {
+      observer = new MutationObserver(records => {
+        if (records.some(record => {
+          if (record.type === 'childList') return record.addedNodes.length > 0;
+          const entry = entries.get(lookup.get(record.target));
+          return !entry?.applied || entry.rendered !== record.target.nodeValue;
+        })) revision++;
+      });
+      observer.observe(document.documentElement, { childList: true, characterData: true, subtree: true });
+    }
+    clearTimeout(watchTimeout);
+    watchTimeout = setTimeout(stopWatching, 300000);
+    return revision;
+  }
   function restore() {
+    stopWatching();
     let restored = 0, changed = 0;
     for (const [id, e] of entries) {
       if (e.applied && e.node.isConnected) {
@@ -80,7 +118,7 @@
     return { restored, changed };
   }
   globalThis.__kotoPage = {
-    collect, apply, restore,
+    collect, apply, restore, setDisplay, watchChanges, stopWatching,
     selection: () => ({ text: window.getSelection()?.toString() || '', hint: document.documentElement.lang || '' })
   };
 })();
