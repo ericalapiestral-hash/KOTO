@@ -40,12 +40,20 @@ async function connect(signal) {
 async function activeDocument() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id) throw new Error('현재 탭을 찾을 수 없습니다.');
+  if (tab.url && /^(?:chrome:|chrome-extension:|edge:|about:|devtools:|https:\/\/(?:chromewebstore\.google\.com\/|chrome\.google\.com\/webstore\b))/i.test(tab.url)) {
+    throw new Error('Chrome 설정, 확장 관리 화면 및 Chrome 웹 스토어에서는 페이지 번역을 사용할 수 없습니다. 일반 웹사이트에서 시도해 주세요.');
+  }
   try {
     const result = await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['page.js'] });
     const documentId = result[0]?.documentId;
     if (!documentId) throw new Error('문서 ID 없음');
     return { tabId: tab.id, documentIds: [documentId] };
-  } catch { throw new Error('현재 페이지에 접근할 수 없습니다. 일반 웹사이트에서 KOTO 아이콘을 다시 클릭해 주세요.'); }
+  } catch (error) {
+    if (/cannot access|permission|gallery/i.test(error.message)) {
+      throw new Error('현재 탭의 접근 권한이 없습니다. 번역할 웹페이지를 연 다음, 주소창 오른쪽의 KOTO 확장 프로그램 아이콘을 클릭해 주세요.');
+    }
+    throw new Error('현재 탭에 번역 기능을 불러오지 못했습니다. 페이지를 새로고침한 뒤 KOTO 아이콘을 클릭해 다시 시도해 주세요.');
+  }
 }
 async function pageCall(target, method, args = []) {
   const r = await chrome.scripting.executeScript({ target, func: (name, values) => globalThis.__kotoPage[name](...values), args: [method, args] });

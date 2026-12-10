@@ -178,7 +178,7 @@ function Get-ModelFile([hashtable]$Launch) {
     return $modelPath
 }
 try {
-    Write-Host "KOTO 0.2.0 | $Mode | $backend" -ForegroundColor Cyan
+    Write-Host "KOTO 0.2.1 | $Mode | $backend" -ForegroundColor Cyan
     # Prevent accidentally starting two large models at the same time.
     $mutex = New-Object -TypeName System.Threading.Mutex -ArgumentList @($false,'Local\KOTO-Translator-8765')
     try { $locked = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
