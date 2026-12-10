@@ -1,0 +1,7 @@
+/engine/*
+!/engine/README.txt
+/models/*
+!/models/README.txt
+/local/
+/benchmark-*.csv
+__pycache__/
